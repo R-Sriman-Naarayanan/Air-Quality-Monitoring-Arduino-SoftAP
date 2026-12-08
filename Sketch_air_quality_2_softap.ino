@@ -31,33 +31,35 @@ WiFiClient clients[MAX_CLIENTS];
 
 // -------- Baselines, Moderation & Scaling --------
 constexpr float TEMP_BASELINE_C   = 25.0f;
-constexpr float TEMP_SPAN_C       = 15.0f;  // 25C -> 0%, 40C -> 100%
+constexpr float TEMP_SPAN_C       = 15.0f;   // 25C -> 0%, 40C -> 100%
 
-// ~0.90V on 12-bit 3.3V ADC is ~1117; allow up to ~0.95V (~1179) as normal fluctuation
-constexpr float GAS_DEADBAND_RAW  = 60.0f;  // ~0.05V fluctuation ignored above baseline
-constexpr float GAS_ACTIVE_SPAN   = 500.0f; // Span above threshold for visible 0..100% rise
+// ~0.90V on 12-bit 3.3V ADC is ~1117; ignore fluctuations up to ~0.95V (~1177)
+constexpr float GAS_DEADBAND_RAW  = 60.0f;   // ~0.05V deadband above baseline
+constexpr float GAS_ACTIVE_SPAN   = 1200.0f; // Smoother scaling (~0.20V rise ~ 20%)
 
 float gasBaselineRaw = 1117.0f;
 
-// -------- Timing & State --------
-constexpr unsigned long SAMPLE_INTERVAL_MS = 2000;
-constexpr unsigned long SWITCH_INTERVAL_MS = 4000;
-constexpr unsigned long DEBOUNCE_MS        = 200;
+// -------- Timing & Views --------
+constexpr unsigned long SAMPLE_INTERVAL_MS  = 2000;
+constexpr unsigned long GRAPH_DWELL_MS    = 4000; // 4s per graph view
+constexpr unsigned long SUMMARY_DWELL_MS  = 5000; // 5s for summary page
+constexpr unsigned long DEBOUNCE_MS         = 200;
 
-enum GraphMode : uint8_t {
-  GRAPH_TEMP = 0,
-  GRAPH_HUMIDITY = 1,
-  GRAPH_GAS = 2,
-  GRAPH_COUNT = 3
+enum ViewMode : uint8_t {
+  VIEW_SUMMARY = 0,
+  VIEW_TEMP = 1,
+  VIEW_HUMIDITY = 2,
+  VIEW_GAS = 3,
+  VIEW_COUNT = 4
 };
 
 portMUX_TYPE stateMux = portMUX_INITIALIZER_UNLOCKED;
-volatile GraphMode activeGraph = GRAPH_TEMP;
+volatile ViewMode activeView = VIEW_SUMMARY;
 volatile bool switchRequested = false;
 volatile uint64_t lastButtonUs = 0;
 
-hw_timer_t* switchTimer = nullptr;
-unsigned long graphShownAtMs = 0;
+hw_timer_t* tickTimer = nullptr;
+unsigned long viewShownAtMs = 0;
 unsigned long lastSampleTime = 0;
 
 constexpr uint8_t NUM_BARS = 20;
@@ -78,8 +80,10 @@ static inline float clamp01(float x) {
   return x;
 }
 
-// Compute moderated gas rise above baseline + deadband:
-// Fluctuations around 0.90V..0.94V (or lower) stay at 0.0f; higher values rise smoothly.
+static inline unsigned long dwellForView(ViewMode v) {
+  return (v == VIEW_SUMMARY) ? SUMMARY_DWELL_MS : GRAPH_DWELL_MS;
+}
+
 static inline float computeGasNorm(int raw) {
   float threshold = gasBaselineRaw + GAS_DEADBAND_RAW;
   if ((float)raw <= threshold) {
@@ -88,6 +92,7 @@ static inline float computeGasNorm(int raw) {
   return clamp01(((float)raw - threshold) / GAS_ACTIVE_SPAN);
 }
 
+// -------- ISRs --------
 void IRAM_ATTR onButtonPressISR() {
   uint64_t nowUs = esp_timer_get_time();
   portENTER_CRITICAL_ISR(&stateMux);
@@ -98,12 +103,17 @@ void IRAM_ATTR onButtonPressISR() {
   portEXIT_CRITICAL_ISR(&stateMux);
 }
 
-void IRAM_ATTR onSwitchTimerISR() {
-  portENTER_CRITICAL_ISR(&stateMux);
-  switchRequested = true;
-  portEXIT_CRITICAL_ISR(&stateMux);
+void IRAM_ATTR onTickTimerISR() {
+  unsigned long nowMs = (unsigned long)(esp_timer_get_time() / 1000ULL);
+  unsigned long dwell = dwellForView(activeView);
+  if ((nowMs - viewShownAtMs) >= dwell) {
+    portENTER_CRITICAL_ISR(&stateMux);
+    switchRequested = true;
+    portEXIT_CRITICAL_ISR(&stateMux);
+  }
 }
 
+// -------- History & Networking --------
 void pushSample(float tNorm, float hNorm, float gNorm) {
   if (histCount < NUM_BARS) {
     tempNormHist[histCount] = tNorm;
@@ -152,26 +162,65 @@ void calibrateGasBaseline() {
     delay(25);
   }
   float measured = (float)sum / samples;
-  // Sanity guard: if pin is floating/weird at boot, keep ~1117 (~0.90V)
   if (measured >= 800.0f && measured <= 1600.0f) {
     gasBaselineRaw = measured;
   }
-  Serial.printf("Gas baseline: %.1f raw (%.2f V) | Deadband: +%.0f raw\n",
-                gasBaselineRaw, (gasBaselineRaw / 4095.0f) * 3.3f, GAS_DEADBAND_RAW);
+  Serial.printf("Gas baseline: %.1f raw (%.2f V)\n",
+                gasBaselineRaw, (gasBaselineRaw / 4095.0f) * 3.3f);
 }
 
-void drawSegmentedGraph(GraphMode mode, unsigned long nowMs) {
-  display.clearDisplay();
+// -------- Display Renderers --------
+void drawSummaryPage() {
+  display.setTextColor(SSD1306_WHITE);
+
+  display.setTextSize(1);
+  display.setCursor(0, 2);
+  display.print("GAS LEVEL");
+
+  constexpr int16_t barX = 0;
+  constexpr int16_t barY = 14;
+  constexpr int16_t barW = 68;
+  constexpr int16_t barH = 11;
+  display.drawRect(barX, barY, barW, barH, SSD1306_WHITE);
+
+  float gNorm = clamp01(latestGasPct / 100.0f);
+  int16_t fillW = (int16_t)roundf(gNorm * (barW - 4));
+  if (gNorm > 0.001f && fillW < 1) fillW = 1;
+  if (fillW > 0) {
+    display.fillRect(barX + 2, barY + 2, fillW, barH - 4, SSD1306_WHITE);
+  }
+
+  display.setTextSize(3);
+  display.setCursor(74, 2);
+  display.printf("%2.0f%%", latestGasPct);
+
+  display.setTextSize(1);
+  display.setCursor(0, 32);
+  display.printf("T: %.1fC  H: %.1f%%", latestTempC, latestHumPct);
+
+  const char* statusStr = "SAFE";
+  if (latestGasPct >= 60.0f) {
+    statusStr = "HIGH";
+  } else if (latestGasPct >= 25.0f) {
+    statusStr = "ELEVATED";
+  }
+
+  display.setTextSize(2);
+  display.setCursor(0, 47);
+  display.print(statusStr);
+}
+
+void drawSegmentedGraph(ViewMode mode) {
   display.setTextColor(SSD1306_WHITE);
   display.setTextSize(1);
 
   const float* bars = nullptr;
   display.setCursor(0, 1);
 
-  if (mode == GRAPH_TEMP) {
+  if (mode == VIEW_TEMP) {
     bars = tempNormHist;
     display.printf("TEMP %.1fC  %.0f%%", latestTempC, latestTempPct);
-  } else if (mode == GRAPH_HUMIDITY) {
+  } else if (mode == VIEW_HUMIDITY) {
     bars = humNormHist;
     display.printf("HUMID %.1f%%", latestHumPct);
   } else {
@@ -195,7 +244,6 @@ void drawSegmentedGraph(GraphMode mode, unsigned long nowMs) {
 
   for (uint8_t i = 0; i < histCount && i < NUM_BARS; i++) {
     float norm = clamp01(bars[i]);
-    // Only draw bar segments if moderated value is actually above 0
     int16_t activeSegs = (norm > 0.001f) ? (int16_t)roundf(norm * maxSegs) : 0;
     if (norm > 0.001f && activeSegs < 1) activeSegs = 1;
 
@@ -205,13 +253,26 @@ void drawSegmentedGraph(GraphMode mode, unsigned long nowMs) {
       display.fillRect(x, y, barWidth, segHeight, SSD1306_WHITE);
     }
   }
+}
 
-  unsigned long elapsed = nowMs - graphShownAtMs;
-  if (elapsed > SWITCH_INTERVAL_MS) elapsed = SWITCH_INTERVAL_MS;
-  uint8_t remW = (uint8_t)(((SWITCH_INTERVAL_MS - elapsed) * SCREEN_WIDTH) / SWITCH_INTERVAL_MS);
-  display.drawFastHLine(0, 58, SCREEN_WIDTH, SSD1306_WHITE);
-  if (remW > 0) {
-    display.fillRect(0, 60, remW, 4, SSD1306_WHITE);
+void renderScreen(ViewMode mode, unsigned long nowMs) {
+  display.clearDisplay();
+
+  if (mode == VIEW_SUMMARY) {
+    drawSummaryPage();
+  } else {
+    drawSegmentedGraph(mode);
+
+    // Show dwell progress bar only on graph views, not on the summary page
+    unsigned long dwell = dwellForView(mode);
+    unsigned long elapsed = nowMs - viewShownAtMs;
+    if (elapsed > dwell) elapsed = dwell;
+    uint8_t remW = (uint8_t)(((dwell - elapsed) * SCREEN_WIDTH) / dwell);
+
+    display.drawFastHLine(0, 58, SCREEN_WIDTH, SSD1306_WHITE);
+    if (remW > 0) {
+      display.fillRect(0, 60, remW, 4, SSD1306_WHITE);
+    }
   }
 
   display.display();
@@ -238,16 +299,16 @@ void setup() {
   calibrateGasBaseline();
 
   unsigned long startMs = millis();
-  graphShownAtMs = startMs;
+  viewShownAtMs = startMs;
   lastSampleTime = startMs;
 
   attachInterrupt(digitalPinToInterrupt(BUTTON_PIN), onButtonPressISR, FALLING);
 
-  switchTimer = timerBegin(1000000);
-  timerAttachInterrupt(switchTimer, &onSwitchTimerISR);
-  timerAlarm(switchTimer, SWITCH_INTERVAL_MS * 1000ULL, true, 0);
+  tickTimer = timerBegin(1000000);
+  timerAttachInterrupt(tickTimer, &onTickTimerISR);
+  timerAlarm(tickTimer, 500000ULL, true, 0);
 
-  drawSegmentedGraph(activeGraph, startMs);
+  renderScreen(activeView, startMs);
 }
 
 void loop() {
@@ -263,9 +324,9 @@ void loop() {
   portEXIT_CRITICAL(&stateMux);
 
   if (doSwitch) {
-    activeGraph = (GraphMode)((((uint8_t)activeGraph) + 1) % GRAPH_COUNT);
-    graphShownAtMs = now;
-    drawSegmentedGraph(activeGraph, now);
+    activeView = (ViewMode)((((uint8_t)activeView) + 1) % VIEW_COUNT);
+    viewShownAtMs = now;
+    renderScreen(activeView, now);
   }
 
   if (now - lastSampleTime >= SAMPLE_INTERVAL_MS) {
@@ -304,7 +365,7 @@ void loop() {
       }
 
       Serial.println(payload);
-      drawSegmentedGraph(activeGraph, now);
+      renderScreen(activeView, now);
     } else {
       Serial.println("[WARN] DHT22 read failed.");
     }
@@ -313,6 +374,6 @@ void loop() {
   static unsigned long lastBarUpdate = 0;
   if (now - lastBarUpdate >= 150) {
     lastBarUpdate = now;
-    drawSegmentedGraph(activeGraph, now);
+    renderScreen(activeView, now);
   }
 }
